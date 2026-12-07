@@ -83,7 +83,7 @@ export default function AboutPage() {
         </h2>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 text-center">
           <div>
-            <div className="text-3xl font-black text-white">{FEATURED_GAMES.length}</div>
+            <div className="text-3xl font-black text-white">{FEATURED_GAMES.length.toLocaleString()}</div>
             <div className="text-xs text-slate-400 mt-1">Verified Games</div>
           </div>
           <div>

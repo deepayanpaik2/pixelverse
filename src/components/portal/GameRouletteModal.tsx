@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import { Dices, X, Star, ArrowRight, RotateCw, Zap } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { GameManifest } from '@/types';
-import { getRandomGamePool } from '@/lib/games';
+import { FEATURED_GAMES, getRandomGamePool } from '@/lib/games';
 import { playSfx } from '@/lib/sfx';
 
 interface GameRouletteModalProps {
@@ -204,7 +204,7 @@ export function GameRouletteModal({ isOpen, onClose }: GameRouletteModalProps) {
           ) : (
             <div className="py-2 text-xs text-slate-400 font-medium animate-pulse flex items-center justify-center gap-2">
               <Zap className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>Scanning 14,000+ games for top-tier action...</span>
+              <span>Scanning {FEATURED_GAMES.length.toLocaleString()} games for top-tier action...</span>
             </div>
           )}
         </div>

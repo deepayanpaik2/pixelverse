@@ -274,7 +274,7 @@ export function Navbar() {
               </div>
               <span className="hidden sm:flex text-[9px] sm:text-[10px] text-slate-400 mt-0.5 tracking-wider font-semibold uppercase items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
-                14,000+ Online Games
+                {FEATURED_GAMES.length.toLocaleString()} Online Games
               </span>
             </div>
           </Link>

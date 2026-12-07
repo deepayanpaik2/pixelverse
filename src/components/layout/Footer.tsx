@@ -4,7 +4,7 @@ import React from 'react';
 import Link from 'next/link';
 import { Shield, Sparkles, Gamepad2, Heart } from 'lucide-react';
 import { BrandMark } from './BrandMark';
-import { CATEGORIES } from '@/lib/games';
+import { CATEGORIES, FEATURED_GAMES } from '@/lib/games';
 import { playSfx } from '@/lib/sfx';
 
 export function Footer() {
@@ -29,7 +29,7 @@ export function Footer() {
             </p>
             <div className="flex items-center gap-2 text-[11px] text-[var(--accent)] font-mono">
               <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-ping" />
-              <span>ARCADE ONLINE • 14,000+ TITLES</span>
+              <span>ARCADE ONLINE • {FEATURED_GAMES.length.toLocaleString()} TITLES</span>
             </div>
           </div>
 
