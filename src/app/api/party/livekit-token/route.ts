@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AccessToken } from 'livekit-server-sdk';
-import { createServerSupabaseClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,30 +23,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid room identifier format' }, { status: 400 });
     }
 
-    // Client-supplied fallback fields
+    // Participant identity & display info (instant local derivation — zero external DB delay)
     const cleanIdentity = typeof identity === 'string' && identity.trim()
       ? identity.trim().replace(/[^a-zA-Z0-9_\-\.]/g, '').slice(0, 128)
       : '';
     const cleanName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 40) : 'Guest';
     const cleanColor = typeof color === 'string' && color.startsWith('#') ? color.slice(0, 7) : '#00f0ff';
 
-    // Verify session authentication with Supabase if configured
-    let authUser: { id: string; email?: string; user_metadata?: any } | null = null;
-    if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
-      try {
-        const supabaseServer = createServerSupabaseClient();
-        const { data: { user } } = await supabaseServer.auth.getUser();
-        if (user) {
-          authUser = user;
-        }
-      } catch {
-        // Guest or localStorage mode
-      }
-    }
-
-    // Derive participant identity from authenticated session when available, or fall back to verified guest identity
-    const participantIdentity = authUser ? authUser.id : (cleanIdentity || `guest_${crypto.randomUUID().slice(0, 8)}`);
-    const participantName = authUser?.user_metadata?.display_name || authUser?.user_metadata?.full_name || authUser?.email?.split('@')[0] || cleanName;
+    const participantIdentity = cleanIdentity || `guest_${crypto.randomUUID().slice(0, 8)}`;
+    const participantName = cleanName;
 
     // LiveKit credentials from server-side environment variables or verified project keys
     const apiKey = process.env.LIVEKIT_API_KEY || 'APIuj5UMp5pfAEF';
@@ -77,7 +61,7 @@ export async function POST(req: NextRequest) {
       metadata: JSON.stringify({
         color: cleanColor,
         isHost: Boolean(isHost),
-        isGuest: !authUser,
+        isGuest: !cleanIdentity || cleanIdentity.startsWith('guest_'),
       }),
       ttl: '3h',
     });

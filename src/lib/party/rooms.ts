@@ -61,6 +61,18 @@ function saveStoredRooms(rooms: PartyRoom[]) {
 
 let inMemoryRooms: PartyRoom[] = loadStoredRooms();
 let inMemoryMessages: Record<string, SavedMessage[]> = {};
+let supabaseOfflineUntil = 0;
+
+function canUseSupabase(): boolean {
+  return Boolean(isSupabaseConfigured()) && Date.now() >= supabaseOfflineUntil;
+}
+
+function markSupabaseOffline(err?: any) {
+  const msg = String(err?.message || err || '');
+  if (!msg || msg.includes('fetch') || msg.includes('network') || msg.includes('AbortError') || msg.includes('Failed')) {
+    supabaseOfflineUntil = Date.now() + 60_000;
+  }
+}
 
 export function roomsBackendReady(): boolean {
   return true;
@@ -125,7 +137,7 @@ export async function createRoom(input: {
   gameId: string | null;
   identity: Identity;
 }): Promise<PartyRoom> {
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
         const controller = new AbortController();
@@ -149,12 +161,17 @@ export async function createRoom(input: {
             .single();
 
           if (!error && data) return data as PartyRoom;
-          if (error && error.code !== '23505') break;
+          if (error && error.code !== '23505') {
+            markSupabaseOffline(error);
+            break;
+          }
         } finally {
           clearTimeout(t);
         }
       }
-    } catch {}
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
 
   // Fallback to in-memory room
@@ -179,7 +196,7 @@ export async function createRoom(input: {
 }
 
 export async function listPublicRooms(gameId?: string | null): Promise<PartyRoom[]> {
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 3000);
@@ -205,10 +222,13 @@ export async function listPublicRooms(gameId?: string | null): Promise<PartyRoom
         if (!error && Array.isArray(data)) {
           return data as PartyRoom[];
         }
+        if (error) markSupabaseOffline(error);
       } finally {
         clearTimeout(t);
       }
-    } catch {}
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
 
   // Fallback to real locally created rooms (never fake bot rooms)
@@ -229,7 +249,7 @@ export async function getRoomByCode(
   const norm = normalizeCode(code);
   let supabaseReachable = false;
 
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 3000);
@@ -243,11 +263,15 @@ export async function getRoomByCode(
         if (!error) {
           supabaseReachable = true;
           if (data) return data as PartyRoom;
+        } else {
+          markSupabaseOffline(error);
         }
       } finally {
         clearTimeout(t);
       }
-    } catch {}
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
 
   const localFound = inMemoryRooms.find((r) => r.code === norm) || loadStoredRooms().find((r) => r.code === norm);
@@ -283,10 +307,13 @@ export async function heartbeat(code: string, count: number): Promise<void> {
     found.member_count = count;
     saveStoredRooms(inMemoryRooms);
   }
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
-      await supabase.rpc('party_room_heartbeat', { p_code: norm, p_count: count });
-    } catch {}
+      const { error } = await supabase.rpc('party_room_heartbeat', { p_code: norm, p_count: count });
+      if (error) markSupabaseOffline(error);
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
 }
 
@@ -297,7 +324,7 @@ export async function closeRoom(code: string, clientId: string): Promise<void> {
     found.is_closed = true;
     saveStoredRooms(inMemoryRooms);
   }
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
       await supabase.rpc('close_party_room', { p_code: norm, p_client_id: clientId });
     } catch {}
@@ -306,7 +333,7 @@ export async function closeRoom(code: string, clientId: string): Promise<void> {
 
 export async function loadMessages(code: string): Promise<SavedMessage[]> {
   const norm = normalizeCode(code);
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
       const { data, error } = await supabase
         .from('party_messages')
@@ -317,7 +344,10 @@ export async function loadMessages(code: string): Promise<SavedMessage[]> {
       if (!error && data && data.length > 0) {
         return (data as SavedMessage[]).reverse();
       }
-    } catch {}
+      if (error) markSupabaseOffline(error);
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
   return inMemoryMessages[norm] || [];
 }
@@ -334,15 +364,18 @@ export async function saveMessage(code: string, id: string, clientId: string, na
   if (!inMemoryMessages[norm]) inMemoryMessages[norm] = [];
   inMemoryMessages[norm].push(msg);
 
-  if (isSupabaseConfigured()) {
+  if (canUseSupabase()) {
     try {
-      await supabase.from('party_messages').insert({
+      const { error } = await supabase.from('party_messages').insert({
         id,
         room_code: norm,
         client_id: clientId,
         sender_name: name.slice(0, 40),
         body: body.slice(0, 500),
       });
-    } catch {}
+      if (error) markSupabaseOffline(error);
+    } catch (e) {
+      markSupabaseOffline(e);
+    }
   }
 }

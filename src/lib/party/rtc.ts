@@ -107,6 +107,8 @@ export class PartyRoomClient {
   private lastJoinOpts: { audio?: boolean; video?: boolean; facingMode?: 'user' | 'environment'; forceRelay?: boolean } = {};
   private bc: BroadcastChannel | null = null;
   private leftManually = false;
+  private attemptId = 0;
+  private tokenAbort: AbortController | null = null;
 
   private listeners = new Set<() => void>();
   private cachedSnapshot: RoomSnapshot;
@@ -215,6 +217,7 @@ export class PartyRoomClient {
   }): Promise<void> {
     if (this.status === 'connecting' || this.status === 'connected') return;
 
+    const myAttempt = ++this.attemptId;
     this.leftManually = false;
     this.lastJoinOpts = { ...this.lastJoinOpts, ...opts };
     this.status = 'connecting';
@@ -226,10 +229,12 @@ export class PartyRoomClient {
     this.me.cameraFacing = this.cameraFacing;
     this.emit();
 
+    const isStale = () => myAttempt !== this.attemptId || this.leftManually;
+
     // 1. Fetch historical room messages (never blocks room join)
     loadMessages(this.code)
       .then((history) => {
-        if (history.length > 0) {
+        if (!isStale() && history.length > 0) {
           const formatted: ChatMessage[] = history.map((h) => ({
             id: h.id,
             senderId: h.client_id,
@@ -245,9 +250,15 @@ export class PartyRoomClient {
       .catch(() => {});
 
     try {
-      // 2. Fetch authenticated LiveKit AccessToken with hard 8s timeout
+      // 2. Fetch authenticated LiveKit AccessToken with 12s timeout
+      if (this.tokenAbort) {
+        try {
+          this.tokenAbort.abort();
+        } catch {}
+      }
       const ctrl = new AbortController();
-      const fetchTimer = setTimeout(() => ctrl.abort(), 8000);
+      this.tokenAbort = ctrl;
+      const fetchTimer = setTimeout(() => ctrl.abort(), 12000);
       let tokenRes: Response;
       try {
         tokenRes = await fetch('/api/party/livekit-token', {
@@ -262,9 +273,18 @@ export class PartyRoomClient {
           }),
           signal: ctrl.signal,
         });
+      } catch (fetchErr: any) {
+        if (isStale()) return;
+        if (fetchErr?.name === 'AbortError') {
+          throw new Error('Token server timed out (/api/party/livekit-token). Check connection and retry.');
+        }
+        throw new Error(fetchErr?.message || 'Network error reaching token endpoint.');
       } finally {
         clearTimeout(fetchTimer);
+        if (this.tokenAbort === ctrl) this.tokenAbort = null;
       }
+
+      if (isStale()) return;
 
       if (!tokenRes.ok) {
         const data = await tokenRes.json().catch(() => ({}));
@@ -280,6 +300,7 @@ export class PartyRoomClient {
       }
 
       const { token, url, identity: serverIdentity } = await tokenRes.json();
+      if (isStale()) return;
       if (!token || !url) throw new Error('Invalid token response from server');
 
       if (serverIdentity && serverIdentity !== this.me.id) {
@@ -288,12 +309,14 @@ export class PartyRoomClient {
 
       // 3. Connect to LiveKit Cloud SFU (with automatic TURN TLS 443 relay fallback)
       const connectToRoom = async (useRelay: boolean) => {
+        if (isStale()) throw new Error('Cancelled');
         if (this.room) {
           try {
             await this.room.disconnect();
           } catch {}
           this.room = null;
         }
+        if (isStale()) throw new Error('Cancelled');
 
         const room = new Room({
           adaptiveStream: true,
@@ -312,19 +335,37 @@ export class PartyRoomClient {
         this.bindRoomEvents(room);
         this.relayMode = useRelay;
         this.connectionStage = useRelay
-          ? 'Retrying via encrypted TCP/443 relay...'
+          ? 'Connecting via encrypted TCP/443 relay...'
           : 'Connecting to LiveKit voice server...';
         this.emit();
 
-        await withTimeout(
-          room.connect(url, token, {
-            autoSubscribe: true,
-            peerConnectionTimeout: 10000,
-            rtcConfig: useRelay ? { iceTransportPolicy: 'relay' } : undefined,
-          }),
-          12000,
-          'Voice server connection timed out (network/firewall may block WebRTC UDP).'
-        );
+        try {
+          await withTimeout(
+            room.connect(url, token, {
+              autoSubscribe: true,
+              peerConnectionTimeout: 10000,
+              rtcConfig: useRelay ? { iceTransportPolicy: 'relay' } : undefined,
+            }),
+            12000,
+            'Voice server connection timed out (network/firewall may block WebRTC).'
+          );
+        } catch (connectErr) {
+          if (this.room === room) {
+            try {
+              await room.disconnect();
+            } catch {}
+            this.room = null;
+          }
+          throw connectErr;
+        }
+
+        if (isStale()) {
+          try {
+            await room.disconnect();
+          } catch {}
+          if (this.room === room) this.room = null;
+          throw new Error('Cancelled');
+        }
 
         return room;
       };
@@ -333,7 +374,8 @@ export class PartyRoomClient {
       try {
         connectedRoom = await connectToRoom(Boolean(opts?.forceRelay));
       } catch (firstErr: any) {
-        if (!opts?.forceRelay && !this.leftManually) {
+        if (isStale()) return;
+        if (!opts?.forceRelay) {
           console.warn('[LiveKit] Direct WebRTC connect failed, falling back to TURN TLS relay:', firstErr?.message);
           connectedRoom = await connectToRoom(true);
         } else {
@@ -341,7 +383,7 @@ export class PartyRoomClient {
         }
       }
 
-      if (this.leftManually) {
+      if (isStale()) {
         connectedRoom.disconnect().catch(() => {});
         return;
       }
@@ -359,13 +401,11 @@ export class PartyRoomClient {
       // 6. Enable Mic & Camera asynchronously so Firefox/browser prompts never block entering the room
       this.enableInitialMedia(connectedRoom, opts);
     } catch (err: any) {
-      if (this.leftManually) return;
+      if (isStale()) return;
       console.error('[LiveKit Join Error]', err);
       this.status = 'error';
       this.connectionStage = 'Voice offline (Chat & Game active)';
-      this.error = err?.name === 'AbortError'
-        ? 'Server request timed out. Check your internet connection and retry.'
-        : err?.message || 'Could not connect to the voice server.';
+      this.error = err?.message || 'Could not connect to the voice server.';
       this.emit();
     }
   }
@@ -424,11 +464,19 @@ export class PartyRoomClient {
   }
 
   async retryConnection(forceRelay = false): Promise<void> {
-    if (this.room) {
+    this.attemptId++;
+    if (this.tokenAbort) {
       try {
-        await this.room.disconnect();
+        this.tokenAbort.abort();
       } catch {}
+      this.tokenAbort = null;
+    }
+    if (this.room) {
+      const oldRoom = this.room;
       this.room = null;
+      try {
+        await oldRoom.disconnect();
+      } catch {}
     }
     this.status = 'idle';
     await this.join({
@@ -874,7 +922,14 @@ export class PartyRoomClient {
    * Leave room and clean up media tracks
    */
   leave(): void {
+    this.attemptId++;
     this.leftManually = true;
+    if (this.tokenAbort) {
+      try {
+        this.tokenAbort.abort();
+      } catch {}
+      this.tokenAbort = null;
+    }
     if (this.bc) {
       try {
         this.bc.close();
