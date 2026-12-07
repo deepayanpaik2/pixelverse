@@ -12,12 +12,11 @@ import {
   Room,
   RoomEvent,
   Track,
-  createLocalVideoTrack,
+  LocalVideoTrack,
   type RemoteParticipant,
   type RemoteTrackPublication,
   type RemoteTrack,
   type Participant,
-  type LocalTrackPublication,
 } from 'livekit-client';
 import { closeRoom, loadMessages, saveMessage, type Identity } from './rooms';
 
@@ -34,6 +33,8 @@ export interface PeerState {
   isLocal: boolean;
   isHost: boolean;
   joinedAt: number;
+  videoTrack: MediaStreamTrack | null;
+  audioTrack: MediaStreamTrack | null;
   stream: MediaStream | null;
   trackCount: number;
   connection: 'local' | 'connecting' | 'connected' | 'failed' | 'closed';
@@ -56,6 +57,11 @@ export interface RoomSnapshot {
   relayMode: boolean;
   error: string | null;
   micError: string | null;
+  busy: {
+    mic: boolean;
+    cam: boolean;
+    screen: boolean;
+  };
   me: PeerState | null;
   peers: PeerState[]; // everyone, local user first
   messages: ChatMessage[];
@@ -109,6 +115,7 @@ export class PartyRoomClient {
   private leftManually = false;
   private attemptId = 0;
   private tokenAbort: AbortController | null = null;
+  private busy = { mic: false, cam: false, screen: false };
 
   private listeners = new Set<() => void>();
   private cachedSnapshot: RoomSnapshot;
@@ -138,6 +145,8 @@ export class PartyRoomClient {
       isLocal: true,
       isHost: this.isHost,
       joinedAt: Date.now(),
+      videoTrack: null,
+      audioTrack: null,
       stream: null,
       trackCount: 0,
       connection: 'local',
@@ -193,14 +202,17 @@ export class PartyRoomClient {
   }
 
   private buildSnapshot(): RoomSnapshot {
+    const meSnapshot = { ...this.me };
+    const remotePeers = this.peers.filter((p) => !p.isLocal).map((p) => ({ ...p }));
     return {
       status: this.status,
       connectionStage: this.connectionStage,
       relayMode: this.relayMode,
       error: this.error,
       micError: this.micError,
-      me: { ...this.me },
-      peers: this.peers.map((p) => ({ ...p })),
+      busy: { ...this.busy },
+      me: meSnapshot,
+      peers: [meSnapshot, ...remotePeers],
       messages: [...this.messages],
       gameSignal: this.gameSignal,
     };
@@ -441,13 +453,21 @@ export class PartyRoomClient {
 
     if (opts?.video) {
       try {
-        await withTimeout(
-          room.localParticipant.setCameraEnabled(true, {
-            facingMode: this.cameraFacing,
-          }),
-          8000,
-          'Camera permission timed out.'
-        );
+        try {
+          await withTimeout(
+            room.localParticipant.setCameraEnabled(true, {
+              facingMode: this.cameraFacing,
+            }),
+            8000,
+            'Camera permission timed out.'
+          );
+        } catch {
+          await withTimeout(
+            room.localParticipant.setCameraEnabled(true),
+            8000,
+            'Camera permission timed out.'
+          );
+        }
         if (this.room === room) {
           this.me.videoOn = true;
         }
@@ -510,11 +530,11 @@ export class PartyRoomClient {
       RoomEvent.TrackSubscribed,
       (track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         console.log(`[LiveKit] Track subscribed: ${track.kind} from ${participant.identity}`);
-        // Attach audio tracks to ensure audio plays reliably across all browsers
         if (track.kind === Track.Kind.Audio) {
-          try {
-            track.attach();
-          } catch {}
+          if (track.mediaStreamTrack) {
+            track.mediaStreamTrack.enabled = !this.me.deafened;
+          }
+          room.startAudio().catch(() => {});
         }
         this.rebuildPeers();
         this.emit();
@@ -526,33 +546,39 @@ export class PartyRoomClient {
       RoomEvent.TrackUnsubscribed,
       (track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         console.log(`[LiveKit] Track unsubscribed: ${track.kind} from ${participant.identity}`);
-        try {
-          track.detach();
-        } catch {}
         this.rebuildPeers();
         this.emit();
       }
     );
 
-    // Track muted / unmuted
+    // Track published / muted / unmuted
+    room.on(RoomEvent.TrackPublished, () => {
+      this.rebuildPeers();
+      this.emit();
+    });
+
     room.on(RoomEvent.TrackMuted, () => {
+      this.rebuildLocalStream();
       this.rebuildPeers();
       this.emit();
     });
 
     room.on(RoomEvent.TrackUnmuted, () => {
+      this.rebuildLocalStream();
       this.rebuildPeers();
       this.emit();
     });
 
-    // Local tracks published
+    // Local tracks published / unpublished
     room.on(RoomEvent.LocalTrackPublished, () => {
       this.rebuildLocalStream();
+      this.rebuildPeers();
       this.emit();
     });
 
     room.on(RoomEvent.LocalTrackUnpublished, () => {
       this.rebuildLocalStream();
+      this.rebuildPeers();
       this.emit();
     });
 
@@ -621,31 +647,47 @@ export class PartyRoomClient {
   }
 
   /**
-   * Reconstruct the local participant MediaStream
+   * Reconstruct the local participant MediaStream and sync peers[0]
    */
   private rebuildLocalStream() {
     if (!this.room) return;
     const local = this.room.localParticipant;
     const tracks: MediaStreamTrack[] = [];
 
-    local.videoTrackPublications.forEach((pub: LocalTrackPublication) => {
-      if (pub.track && pub.track.mediaStreamTrack && !pub.isMuted) {
-        tracks.push(pub.track.mediaStreamTrack);
-      }
-    });
+    const camPub = local.getTrackPublication(Track.Source.Camera);
+    const screenPub = local.getTrackPublication(Track.Source.ScreenShare);
+    const micPub = local.getTrackPublication(Track.Source.Microphone);
 
-    local.audioTrackPublications.forEach((pub: LocalTrackPublication) => {
-      if (pub.track && pub.track.mediaStreamTrack && !pub.isMuted) {
-        tracks.push(pub.track.mediaStreamTrack);
-      }
-    });
+    const camTrack =
+      camPub?.track?.mediaStreamTrack && !camPub.isMuted && camPub.track.mediaStreamTrack.readyState === 'live'
+        ? camPub.track.mediaStreamTrack
+        : null;
+    const screenTrack =
+      screenPub?.track?.mediaStreamTrack && !screenPub.isMuted && screenPub.track.mediaStreamTrack.readyState === 'live'
+        ? screenPub.track.mediaStreamTrack
+        : null;
+    const micTrack =
+      micPub?.track?.mediaStreamTrack && !micPub.isMuted && micPub.track.mediaStreamTrack.readyState === 'live'
+        ? micPub.track.mediaStreamTrack
+        : null;
 
+    if (screenTrack) tracks.push(screenTrack);
+    if (camTrack && camTrack !== screenTrack) tracks.push(camTrack);
+    if (micTrack) tracks.push(micTrack);
+
+    const videoTrack = screenTrack || camTrack;
+    this.me.videoTrack = videoTrack;
+    this.me.audioTrack = micTrack;
     this.me.stream = tracks.length > 0 ? new MediaStream(tracks) : null;
     this.me.trackCount = tracks.length;
-    this.me.videoOn = local.isCameraEnabled;
-    this.me.audioOn = local.isMicrophoneEnabled;
-    this.me.screenOn = local.isScreenShareEnabled;
+    this.me.videoOn = Boolean(camTrack) || local.isCameraEnabled;
+    this.me.audioOn = Boolean(micTrack) || local.isMicrophoneEnabled;
+    this.me.screenOn = Boolean(screenTrack) || local.isScreenShareEnabled;
     this.me.cameraFacing = this.cameraFacing;
+
+    // Keep peers[0] strictly in sync with this.me at all times
+    const remotes = this.peers.filter((p) => !p.isLocal);
+    this.peers = [{ ...this.me }, ...remotes];
   }
 
   /**
@@ -657,22 +699,35 @@ export class PartyRoomClient {
       return;
     }
 
+    this.rebuildLocalStream();
     const peerList: PeerState[] = [{ ...this.me }];
 
     this.room.remoteParticipants.forEach((remote: RemoteParticipant) => {
       const tracks: MediaStreamTrack[] = [];
 
-      remote.videoTrackPublications.forEach((pub) => {
-        if (pub.track && pub.track.mediaStreamTrack && pub.isSubscribed && !pub.isMuted) {
-          tracks.push(pub.track.mediaStreamTrack);
-        }
-      });
+      const camPub = remote.getTrackPublication(Track.Source.Camera);
+      const screenPub = remote.getTrackPublication(Track.Source.ScreenShare);
+      const micPub = remote.getTrackPublication(Track.Source.Microphone);
 
-      remote.audioTrackPublications.forEach((pub) => {
-        if (pub.track && pub.track.mediaStreamTrack && pub.isSubscribed && !pub.isMuted) {
-          tracks.push(pub.track.mediaStreamTrack);
-        }
-      });
+      const camTrack =
+        camPub?.track?.mediaStreamTrack && camPub.isSubscribed && !camPub.isMuted && camPub.track.mediaStreamTrack.readyState === 'live'
+          ? camPub.track.mediaStreamTrack
+          : null;
+      const screenTrack =
+        screenPub?.track?.mediaStreamTrack && screenPub.isSubscribed && !screenPub.isMuted && screenPub.track.mediaStreamTrack.readyState === 'live'
+          ? screenPub.track.mediaStreamTrack
+          : null;
+      const micTrack =
+        micPub?.track?.mediaStreamTrack && micPub.isSubscribed && !micPub.isMuted && micPub.track.mediaStreamTrack.readyState === 'live'
+          ? micPub.track.mediaStreamTrack
+          : null;
+
+      if (micTrack) {
+        micTrack.enabled = !this.me.deafened;
+        tracks.push(micTrack);
+      }
+      if (screenTrack) tracks.push(screenTrack);
+      if (camTrack && camTrack !== screenTrack) tracks.push(camTrack);
 
       // Parse metadata for color and host badge
       let color = colorFor(remote.identity);
@@ -690,14 +745,16 @@ export class PartyRoomClient {
         id: remote.identity,
         name: remote.name || 'Player',
         color,
-        audioOn: remote.isMicrophoneEnabled,
-        videoOn: remote.isCameraEnabled,
-        screenOn: remote.isScreenShareEnabled,
+        audioOn: Boolean(micTrack) || remote.isMicrophoneEnabled,
+        videoOn: Boolean(camTrack) || remote.isCameraEnabled,
+        screenOn: Boolean(screenTrack) || remote.isScreenShareEnabled,
         deafened: false,
         speaking: remote.isSpeaking,
         isLocal: false,
         isHost: isRemoteHost,
         joinedAt: remote.joinedAt ? remote.joinedAt.getTime() : Date.now(),
+        videoTrack: screenTrack || camTrack,
+        audioTrack: micTrack,
         stream: tracks.length > 0 ? new MediaStream(tracks) : null,
         trackCount: tracks.length,
         connection: remote.connectionQuality === 'lost' ? 'failed' : 'connected',
@@ -708,14 +765,28 @@ export class PartyRoomClient {
   }
 
   /**
+   * Ensure browser audio playback is unlocked on user interaction
+   */
+  unlockAudio(): void {
+    if (this.room) {
+      this.room.startAudio().catch(() => {});
+    }
+  }
+
+  /**
    * Microphone Toggle
    */
   async toggleMic(): Promise<void> {
+    this.unlockAudio();
     if (!this.room || this.status !== 'connected') {
       this.micError = 'Connect to voice first to use your microphone.';
       this.emit();
       return;
     }
+    if (this.busy.mic) return;
+    this.busy.mic = true;
+    this.emit();
+
     const next = !this.me.audioOn;
     try {
       await withTimeout(
@@ -723,13 +794,14 @@ export class PartyRoomClient {
         8000,
         'Microphone prompt timed out. Allow mic permission in your browser.'
       );
-      this.me.audioOn = next;
       this.micError = null;
       this.rebuildLocalStream();
-      this.emit();
     } catch (err: any) {
       console.warn('[LiveKit] toggleMic failed:', err);
       this.micError = err?.message || 'Microphone access failed. Please check browser permissions.';
+      this.rebuildLocalStream();
+    } finally {
+      this.busy.mic = false;
       this.emit();
     }
   }
@@ -738,59 +810,89 @@ export class PartyRoomClient {
    * Camera Toggle
    */
   async toggleCamera(): Promise<void> {
+    this.unlockAudio();
     if (!this.room || this.status !== 'connected') {
       this.micError = 'Connect to voice first to enable your camera.';
       this.emit();
       return;
     }
+    if (this.busy.cam) return;
+    this.busy.cam = true;
+    this.emit();
+
     const next = !this.me.videoOn;
     try {
-      await withTimeout(
-        this.room.localParticipant.setCameraEnabled(next, {
-          facingMode: this.cameraFacing,
-        }),
-        8000,
-        'Camera prompt timed out.'
-      );
-      this.me.videoOn = next;
+      if (next) {
+        try {
+          await withTimeout(
+            this.room.localParticipant.setCameraEnabled(true, {
+              facingMode: this.cameraFacing,
+            }),
+            8000,
+            'Camera prompt timed out.'
+          );
+        } catch {
+          // Fallback to default device without facingMode constraint (desktops/laptops)
+          await withTimeout(
+            this.room.localParticipant.setCameraEnabled(true),
+            8000,
+            'Camera prompt timed out.'
+          );
+        }
+      } else {
+        await this.room.localParticipant.setCameraEnabled(false);
+      }
+      this.micError = null;
       this.rebuildLocalStream();
-      this.emit();
     } catch (err: any) {
       console.warn('[LiveKit] toggleCamera failed:', err);
       this.micError = 'Camera permission denied or no camera detected.';
+      this.rebuildLocalStream();
+    } finally {
+      this.busy.cam = false;
       this.emit();
     }
   }
 
   /**
-   * Flip Camera for Mobile & Touch devices (Front / Back)
+   * Flip Camera for Mobile & Multi-Camera Desktops
    */
   async flipCamera(): Promise<void> {
-    if (!this.room || !this.me.videoOn) return;
+    if (!this.room || !this.me.videoOn || this.busy.cam) return;
+    const camPub = this.room.localParticipant.getTrackPublication(Track.Source.Camera);
+    if (!camPub?.track) return;
+
+    this.busy.cam = true;
+    this.emit();
+
     const nextFacing = this.cameraFacing === 'user' ? 'environment' : 'user';
-    this.cameraFacing = nextFacing;
-    this.me.cameraFacing = nextFacing;
-
     try {
-      const camPub = this.room.localParticipant.getTrackPublication(Track.Source.Camera);
-      if (camPub && camPub.track) {
-        await this.room.localParticipant.unpublishTrack(camPub.track);
-        camPub.track.stop();
+      const devices = await Room.getLocalDevices('videoinput', false).catch(() => []);
+      if (devices.length > 1) {
+        const currentId = camPub.track.mediaStreamTrack?.getSettings()?.deviceId;
+        const idx = devices.findIndex((d) => d.deviceId === currentId);
+        const target = devices[(idx + 1) % devices.length];
+        await this.room.switchActiveDevice('videoinput', target.deviceId);
+        const label = (target.label || '').toLowerCase();
+        this.cameraFacing =
+          label.includes('back') || label.includes('rear') || label.includes('environment')
+            ? 'environment'
+            : nextFacing;
+        this.micError = null;
+      } else {
+        await (camPub.track as LocalVideoTrack).restartTrack({ facingMode: nextFacing });
+        this.cameraFacing = nextFacing;
+        this.micError = null;
       }
-
-      const newTrack = await createLocalVideoTrack({
-        facingMode: nextFacing,
-        resolution: { width: 1280, height: 720, frameRate: 30 },
-      });
-
-      await this.room.localParticipant.publishTrack(newTrack, {
-        source: Track.Source.Camera,
-      });
-
+      this.me.cameraFacing = this.cameraFacing;
       this.rebuildLocalStream();
-      this.emit();
     } catch (err: any) {
-      console.error('[LiveKit] Flip camera failed:', err);
+      console.warn('[LiveKit] Flip camera fallback note:', err);
+      this.micError = 'Only 1 camera detected on this device.';
+      this.rebuildLocalStream();
+    } finally {
+      this.busy.cam = false;
+      this.emit();
     }
   }
 
@@ -798,17 +900,27 @@ export class PartyRoomClient {
    * Screen Share Toggle
    */
   async toggleScreen(): Promise<void> {
-    if (!this.room) return;
+    this.unlockAudio();
+    if (!this.room || this.status !== 'connected') {
+      this.micError = 'Connect to voice first before sharing your screen.';
+      this.emit();
+      return;
+    }
+    if (this.busy.screen) return;
+    this.busy.screen = true;
+    this.emit();
+
     const next = !this.me.screenOn;
     try {
       await this.room.localParticipant.setScreenShareEnabled(next);
-      this.me.screenOn = next;
+      this.micError = null;
       this.rebuildLocalStream();
-      this.emit();
     } catch (err: any) {
       console.warn('[LiveKit] toggleScreen failed or cancelled:', err);
-      this.me.screenOn = false;
+      this.micError = next ? 'Screen share cancelled or not supported on this browser.' : null;
       this.rebuildLocalStream();
+    } finally {
+      this.busy.screen = false;
       this.emit();
     }
   }
@@ -817,6 +929,7 @@ export class PartyRoomClient {
    * Deafen Toggle (Stop hearing remote audio)
    */
   toggleDeafen(): void {
+    this.unlockAudio();
     this.me.deafened = !this.me.deafened;
     if (this.room) {
       this.room.remoteParticipants.forEach((p) => {
@@ -827,6 +940,7 @@ export class PartyRoomClient {
         });
       });
     }
+    this.rebuildLocalStream();
     this.emit();
   }
 

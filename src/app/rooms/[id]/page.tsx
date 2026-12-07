@@ -61,22 +61,41 @@ function Tile({
   compact?: boolean;
   onFlipCamera?: () => void;
 }) {
-  const ref = useRef<HTMLVideoElement>(null);
-  const showVideo = p.videoOn || p.screenOn;
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const showVideo = Boolean(p.videoTrack) && (p.videoOn || p.screenOn);
+  const videoTrackId = p.videoTrack?.id || null;
+  const audioTrackId = p.audioTrack?.id || null;
 
   useEffect(() => {
-    const el = ref.current;
+    const el = videoRef.current;
     if (!el) return;
-    if (p.stream && p.trackCount > 0) {
-      el.srcObject = new MediaStream(p.stream.getTracks());
+    if (p.videoTrack && showVideo) {
+      el.srcObject = new MediaStream([p.videoTrack]);
       el.play().catch(() => {});
     } else {
       el.srcObject = null;
     }
-  }, [p.stream, p.trackCount]);
+  }, [videoTrackId, p.videoTrack, showVideo]);
 
   useEffect(() => {
-    if (ref.current) ref.current.muted = p.isLocal || deafened;
+    const el = audioRef.current;
+    if (!el || p.isLocal) return;
+    if (p.audioTrack) {
+      el.srcObject = new MediaStream([p.audioTrack]);
+      el.muted = deafened;
+      if (!deafened) {
+        el.play().catch(() => {});
+      }
+    } else {
+      el.srcObject = null;
+    }
+  }, [audioTrackId, p.audioTrack, p.isLocal, deafened]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.muted = p.isLocal || deafened;
+    }
   }, [p.isLocal, deafened]);
 
   const initials = p.name.trim().slice(0, 2).toUpperCase() || '?';
@@ -89,15 +108,19 @@ function Tile({
           : 'border-white/10 hover:border-white/20'
       } ${compact ? 'w-36 sm:w-44 shrink-0 shadow-md' : 'w-full shadow-xl'}`}
     >
-      {/* Video element */}
+      {/* Dedicated muted video renderer (never blocked by autoplay, never flickers on mic mute) */}
       <video
-        ref={ref}
+        ref={videoRef}
         autoPlay
         playsInline
+        muted
         className={`absolute inset-0 w-full h-full ${p.screenOn ? 'object-contain bg-black' : 'object-cover'} ${
           showVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
         } ${p.isLocal && p.videoOn && !p.screenOn && p.cameraFacing !== 'environment' ? '-scale-x-100' : ''}`}
       />
+
+      {/* Dedicated remote audio element controlled by Deafen */}
+      {!p.isLocal && <audio ref={audioRef} autoPlay playsInline className="hidden" />}
 
       {/* Floating Flip Camera button on local tile for mobile & touch users */}
       {p.isLocal && p.videoOn && !p.screenOn && onFlipCamera && (
@@ -700,35 +723,112 @@ function RoomView({ room, client, onLeft }: { room: PartyRoom; client: PartyRoom
 
           {/* Controls Bar */}
           <div className="flex flex-wrap items-center justify-center gap-2 p-3 rounded-2xl bg-[#090b11] border border-white/10 shadow-xl">
-            <button type="button" onClick={() => client.toggleMic()} className={btn(me.audioOn)} title="Microphone">
-              {me.audioOn ? <Mic className="w-4 h-4 text-emerald-400" /> : <MicOff className="w-4 h-4" />}
-              <span className="hidden sm:inline">{me.audioOn ? 'Mute' : 'Unmute'}</span>
+            <button
+              type="button"
+              disabled={snap.busy.mic}
+              onClick={() => {
+                playSfx('toggle');
+                client.toggleMic();
+              }}
+              className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer active:scale-95 shadow-sm disabled:opacity-60 ${
+                me.audioOn
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'bg-rose-500/20 border-rose-500/50 text-rose-200 hover:bg-rose-500/30 shadow-[0_0_12px_rgba(244,63,94,0.25)]'
+              }`}
+              title={me.audioOn ? 'Click to mute microphone' : 'Click to unmute microphone'}
+            >
+              {snap.busy.mic ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : me.audioOn ? (
+                <Mic className="w-4 h-4 text-emerald-400" />
+              ) : (
+                <MicOff className="w-4 h-4 text-rose-400" />
+              )}
+              <span className="hidden sm:inline">{me.audioOn ? 'Mic On' : 'Muted'}</span>
             </button>
-            <button type="button" onClick={() => client.toggleCamera()} className={btn(me.videoOn)} title="Camera">
-              {me.videoOn ? <Video className="w-4 h-4 text-[var(--accent)]" /> : <VideoOff className="w-4 h-4" />}
-              <span className="hidden sm:inline">{me.videoOn ? 'Camera off' : 'Camera on'}</span>
+
+            <button
+              type="button"
+              disabled={snap.busy.cam}
+              onClick={() => {
+                playSfx('toggle');
+                client.toggleCamera();
+              }}
+              className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer active:scale-95 shadow-sm disabled:opacity-60 ${
+                me.videoOn
+                  ? 'bg-[var(--accent)]/15 border-[var(--accent)]/50 text-[var(--accent)] shadow-[0_0_12px_var(--accent-glow)] hover:bg-[var(--accent)]/25'
+                  : 'bg-white/10 border-white/15 text-slate-200 hover:border-[var(--accent)]/50 hover:text-white'
+              }`}
+              title={me.videoOn ? 'Click to turn camera off' : 'Click to turn camera on'}
+            >
+              {snap.busy.cam ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : me.videoOn ? (
+                <Video className="w-4 h-4 text-[var(--accent)]" />
+              ) : (
+                <VideoOff className="w-4 h-4 text-slate-400" />
+              )}
+              <span className="hidden sm:inline">{me.videoOn ? 'Cam On' : 'Cam Off'}</span>
             </button>
+
             {me.videoOn && (
               <button
                 type="button"
-                onClick={() => client.flipCamera()}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all border bg-white/5 border-white/15 text-slate-100 hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95 shadow-sm cursor-pointer"
-                title="Flip camera (Front / Back for mobiles)"
+                disabled={snap.busy.cam}
+                onClick={() => {
+                  playSfx('tap');
+                  client.flipCamera();
+                }}
+                className="flex items-center gap-1.5 px-3 py-2 sm:py-2.5 rounded-xl text-xs font-bold transition-all border bg-white/10 border-white/15 text-slate-100 hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95 shadow-sm cursor-pointer disabled:opacity-60"
+                title="Switch camera (Front / Back or next webcam)"
               >
                 <SwitchCamera className="w-4 h-4 text-[var(--accent)]" />
-                <span className="hidden sm:inline">Flip camera</span>
+                <span className="hidden sm:inline">Flip</span>
                 <span className="text-[9px] uppercase font-mono px-1.5 py-0.5 rounded bg-black/50 text-[var(--accent)] border border-[var(--accent)]/30">
                   {me.cameraFacing === 'environment' ? 'Back' : 'Front'}
                 </span>
               </button>
             )}
-            <button type="button" onClick={() => client.toggleScreen()} className={btn(true)} title="Share your screen">
-              {me.screenOn ? <MonitorOff className="w-4 h-4 text-rose-400" /> : <MonitorUp className="w-4 h-4 text-purple-400" />}
-              <span className="hidden sm:inline">{me.screenOn ? 'Stop sharing' : 'Share screen'}</span>
+
+            <button
+              type="button"
+              disabled={snap.busy.screen}
+              onClick={() => {
+                playSfx('toggle');
+                client.toggleScreen();
+              }}
+              className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer active:scale-95 shadow-sm disabled:opacity-60 ${
+                me.screenOn
+                  ? 'bg-purple-500/20 border-purple-400/60 text-purple-200 shadow-[0_0_12px_rgba(168,85,247,0.4)] hover:bg-purple-500/30'
+                  : 'bg-white/10 border-white/15 text-slate-200 hover:border-purple-400/50 hover:text-white'
+              }`}
+              title={me.screenOn ? 'Stop sharing your screen' : 'Share your screen with the party'}
+            >
+              {snap.busy.screen ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : me.screenOn ? (
+                <MonitorOff className="w-4 h-4 text-rose-400" />
+              ) : (
+                <MonitorUp className="w-4 h-4 text-purple-400" />
+              )}
+              <span className="hidden sm:inline">{me.screenOn ? 'Stop Share' : 'Share Screen'}</span>
             </button>
-            <button type="button" onClick={() => client.toggleDeafen()} className={btn(!me.deafened)} title="Deafen (stop hearing everyone)">
-              {me.deafened ? <HeadphoneOff className="w-4 h-4" /> : <Headphones className="w-4 h-4 text-purple-400" />}
-              <span className="hidden sm:inline">{me.deafened ? 'Undeafen' : 'Deafen'}</span>
+
+            <button
+              type="button"
+              onClick={() => {
+                playSfx('toggle');
+                client.toggleDeafen();
+              }}
+              className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer active:scale-95 shadow-sm ${
+                me.deafened
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 hover:bg-rose-500/30'
+                  : 'bg-white/10 border-white/15 text-slate-200 hover:border-purple-400/50 hover:text-white'
+              }`}
+              title={me.deafened ? 'Click to undeafen audio' : 'Deafen (mute all incoming voice)'}
+            >
+              {me.deafened ? <HeadphoneOff className="w-4 h-4 text-rose-400" /> : <Headphones className="w-4 h-4 text-purple-400" />}
+              <span className="hidden sm:inline">{me.deafened ? 'Deafened' : 'Deafen'}</span>
             </button>
 
             {client.isHost && game && (
