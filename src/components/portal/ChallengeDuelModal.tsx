@@ -168,7 +168,12 @@ export function ChallengeDuelModal({
           onClick={() => {
             playSfx('launch');
             onClose();
-            router.push(`/rooms/${roomCode}?duel=1`);
+            try {
+              const target = new URL(duelUrl);
+              router.push(`${target.pathname}${target.search}`);
+            } catch {
+              router.push(`/rooms/${roomCode}?duel=1&game=${encodeURIComponent(game.id)}`);
+            }
           }}
           className="btn-gaming w-full py-3 px-5 sm:py-3.5 sm:px-6 rounded-2xl font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-[0_8px_25px_rgba(244,63,94,0.4)] shrink-0"
         >

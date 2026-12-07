@@ -29,6 +29,9 @@ import {
   Minimize2,
   RotateCw,
   RotateCcw,
+  RefreshCw,
+  ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
 import { useAuth } from '@/features/auth/AuthContext';
 import { FEATURED_GAMES } from '@/lib/games';
@@ -362,11 +365,20 @@ function RoomView({ room, client, onLeft }: { room: PartyRoom; client: PartyRoom
   }, [snap.messages.length]);
 
   useEffect(() => {
-    if (snap.status === 'closed' || snap.status === 'full' || snap.status === 'error') onLeft();
+    if (snap.status === 'closed' || snap.status === 'full') onLeft();
   }, [snap.status, onLeft]);
 
+  const buildInviteUrl = () => {
+    const params = new URLSearchParams();
+    if (room.name) params.set('name', room.name);
+    if (room.selected_game_id) params.set('game', room.selected_game_id);
+    if (isDuel) params.set('duel', '1');
+    const qs = params.toString();
+    return `${window.location.origin}/rooms/${room.code}${qs ? `?${qs}` : ''}`;
+  };
+
   const copyLink = () => {
-    navigator.clipboard.writeText(`${window.location.origin}/rooms/${room.code}`);
+    navigator.clipboard.writeText(buildInviteUrl());
     setCopied(true);
     playSfx('tap');
     setTimeout(() => setCopied(false), 2000);
@@ -471,6 +483,65 @@ function RoomView({ room, client, onLeft }: { room: PartyRoom; client: PartyRoom
           </div>
         </div>
       </div>
+
+      {/* Discord-Style Live Voice Connection Status Bar */}
+      {snap.status === 'connecting' && (
+        <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+            <span className="font-bold">{snap.connectionStage || 'Connecting voice...'}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => client.retryConnection(true)}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-bold text-amber-100 transition-colors cursor-pointer"
+          >
+            Switch to TCP/443 Relay
+          </button>
+        </div>
+      )}
+
+      {snap.status === 'connected' && (
+        <div className="px-3.5 py-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.07] text-xs text-emerald-300 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse" />
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="font-bold">{snap.connectionStage || 'Voice Connected'}</span>
+          </div>
+          <span className="text-[10px] font-mono text-emerald-400/80 hidden sm:inline">
+            Free LiveKit SFU {snap.relayMode ? '• TURN TLS 443' : '• Low Latency'}
+          </span>
+        </div>
+      )}
+
+      {snap.status === 'error' && (
+        <div className="p-3 rounded-xl border border-rose-500/35 bg-rose-500/10 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <WifiOff className="w-4 h-4 shrink-0 text-rose-400" />
+            <div className="min-w-0">
+              <span className="font-bold block">Voice Offline (Chat &amp; Game still active)</span>
+              <span className="text-[11px] text-rose-300/90 break-words">{snap.error}</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => client.retryConnection(false)}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-[11px] font-bold text-white cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => client.retryConnection(true)}
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--accent)] text-black text-[11px] font-extrabold hover:bg-white cursor-pointer"
+              title="Use encrypted TCP port 443 for strict campus/Wi-Fi firewalls"
+            >
+              Firewall Mode
+            </button>
+          </div>
+        </div>
+      )}
 
       {snap.micError && (
         <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-300 flex items-center gap-2">
@@ -847,6 +918,10 @@ function RoomPageContent() {
     };
   }, [client, wantCam, cameraFacing, stopJoinPreview]);
 
+  const urlName = searchParams?.get('name');
+  const urlGame = searchParams?.get('game');
+  const urlDuel = searchParams?.get('duel') === '1' || searchParams?.get('duel') === 'true';
+
   useEffect(() => {
     if (!roomsBackendReady()) {
       setLoadError('Database backend is not available.');
@@ -854,7 +929,7 @@ function RoomPageContent() {
       return;
     }
     setName(getIdentity(user?.display_name).name);
-    getRoomByCode(code)
+    getRoomByCode(code, { name: urlName, gameId: urlGame, duel: urlDuel })
       .then((r) => {
         if (!r || r.is_closed) setLoadState('notfound');
         else {
@@ -866,7 +941,7 @@ function RoomPageContent() {
         setLoadError(e?.message || 'Could not load the room.');
         setLoadState('error');
       });
-  }, [code, user?.display_name]);
+  }, [code, user?.display_name, urlName, urlGame, urlDuel]);
 
   // Clean disconnect when leaving page
   useEffect(() => {
@@ -879,7 +954,11 @@ function RoomPageContent() {
     };
   }, [client]);
 
-  const join = async () => {
+  const handleLeave = useCallback(() => {
+    router.push('/rooms');
+  }, [router]);
+
+  const join = () => {
     if (!room || joining) return;
     setJoining(true);
     stopJoinPreview();
@@ -893,7 +972,9 @@ function RoomPageContent() {
       maxParticipants: room.max_participants,
       hostClientId: room.host_client_id,
     });
-    await c.join({ audio: wantMic, video: wantCam, facingMode: cameraFacing });
+    // Start voice/video handshake in the background and enter room immediately
+    // so slow WebRTC ICE or browser mic permission prompts never freeze the Join button.
+    c.join({ audio: wantMic, video: wantCam, facingMode: cameraFacing });
     setClient(c);
     setJoining(false);
   };
@@ -959,7 +1040,7 @@ function RoomPageContent() {
 
   // Active connected room view
   if (client) {
-    return <RoomView room={room} client={client} onLeft={() => router.push('/rooms')} />;
+    return <RoomView room={room} client={client} onLeft={handleLeave} />;
   }
 
   const selectedGame = FEATURED_GAMES.find((g) => g.id === room.selected_game_id);

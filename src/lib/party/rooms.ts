@@ -128,24 +128,31 @@ export async function createRoom(input: {
   if (isSupabaseConfigured()) {
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
-        const { data, error } = await supabase
-          .from('party_rooms')
-          .insert({
-            code: generateRoomCode(),
-            name: input.name.slice(0, 60),
-            description: input.description.slice(0, 160),
-            visibility: input.visibility,
-            max_participants: Math.min(12, Math.max(2, input.maxParticipants)),
-            selected_game_id: input.gameId,
-            host_client_id: input.identity.clientId,
-            host_name: input.identity.name,
-            member_count: 0,
-          })
-          .select()
-          .single();
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 3000);
+        try {
+          const { data, error } = await supabase
+            .from('party_rooms')
+            .insert({
+              code: generateRoomCode(),
+              name: input.name.slice(0, 60),
+              description: input.description.slice(0, 160),
+              visibility: input.visibility,
+              max_participants: Math.min(12, Math.max(2, input.maxParticipants)),
+              selected_game_id: input.gameId,
+              host_client_id: input.identity.clientId,
+              host_name: input.identity.name,
+              member_count: 0,
+            })
+            .select()
+            .abortSignal(controller.signal)
+            .single();
 
-        if (!error && data) return data as PartyRoom;
-        if (error && error.code !== '23505') break;
+          if (!error && data) return data as PartyRoom;
+          if (error && error.code !== '23505') break;
+        } finally {
+          clearTimeout(t);
+        }
       }
     } catch {}
   }
@@ -174,25 +181,32 @@ export async function createRoom(input: {
 export async function listPublicRooms(gameId?: string | null): Promise<PartyRoom[]> {
   if (isSupabaseConfigured()) {
     try {
-      const since = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-      let query = supabase
-        .from('party_rooms')
-        .select('*')
-        .eq('visibility', 'public')
-        .eq('is_closed', false)
-        .gt('last_active_at', since);
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 3000);
+      try {
+        const since = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+        let query = supabase
+          .from('party_rooms')
+          .select('*')
+          .eq('visibility', 'public')
+          .eq('is_closed', false)
+          .gt('last_active_at', since)
+          .abortSignal(controller.signal);
 
-      if (gameId) {
-        query = query.eq('selected_game_id', gameId);
-      }
+        if (gameId) {
+          query = query.eq('selected_game_id', gameId);
+        }
 
-      const { data, error } = await query
-        .order('member_count', { ascending: false })
-        .order('created_at', { ascending: false })
-        .limit(50);
+        const { data, error } = await query
+          .order('member_count', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(50);
 
-      if (!error && Array.isArray(data)) {
-        return data as PartyRoom[];
+        if (!error && Array.isArray(data)) {
+          return data as PartyRoom[];
+        }
+      } finally {
+        clearTimeout(t);
       }
     } catch {}
   }
@@ -208,19 +222,57 @@ export async function listPublicRooms(gameId?: string | null): Promise<PartyRoom
   });
 }
 
-export async function getRoomByCode(code: string): Promise<PartyRoom | null> {
+export async function getRoomByCode(
+  code: string,
+  fallbackMeta?: { name?: string | null; gameId?: string | null; duel?: boolean }
+): Promise<PartyRoom | null> {
   const norm = normalizeCode(code);
+  let supabaseReachable = false;
+
   if (isSupabaseConfigured()) {
     try {
-      const { data, error } = await supabase
-        .from('party_rooms')
-        .select('*')
-        .eq('code', norm)
-        .maybeSingle();
-      if (!error && data) return data as PartyRoom;
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 3000);
+      try {
+        const { data, error } = await supabase
+          .from('party_rooms')
+          .select('*')
+          .eq('code', norm)
+          .abortSignal(controller.signal)
+          .maybeSingle();
+        if (!error) {
+          supabaseReachable = true;
+          if (data) return data as PartyRoom;
+        }
+      } finally {
+        clearTimeout(t);
+      }
     } catch {}
   }
-  return inMemoryRooms.find(r => r.code === norm) || null;
+
+  const localFound = inMemoryRooms.find((r) => r.code === norm) || loadStoredRooms().find((r) => r.code === norm);
+  if (localFound) return localFound;
+
+  // Cross-device invite link support (works cleanly with LiveKit SFU even without a central DB row)
+  if (/^[A-Z0-9]{4,12}$/.test(norm) && (!supabaseReachable || fallbackMeta?.duel || fallbackMeta?.gameId || fallbackMeta?.name)) {
+    return {
+      id: `live-${norm}`,
+      code: norm,
+      name: (fallbackMeta?.name || (fallbackMeta?.duel ? `⚔️ 1v1 Duel Room #${norm}` : `Pixelverse Party #${norm}`)).slice(0, 60),
+      description: fallbackMeta?.duel ? '1v1 Duel Room • Voice, Video & Game Sync' : 'Live Voice, Video & Screen Sharing Party',
+      host_client_id: 'remote-host',
+      host_name: 'Host',
+      visibility: 'unlisted',
+      max_participants: fallbackMeta?.duel ? 2 : 8,
+      selected_game_id: fallbackMeta?.gameId || null,
+      member_count: 1,
+      is_closed: false,
+      created_at: new Date().toISOString(),
+      last_active_at: new Date().toISOString(),
+    };
+  }
+
+  return null;
 }
 
 export async function heartbeat(code: string, count: number): Promise<void> {

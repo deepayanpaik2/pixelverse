@@ -52,6 +52,8 @@ export type RoomStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'full' 
 
 export interface RoomSnapshot {
   status: RoomStatus;
+  connectionStage: string;
+  relayMode: boolean;
   error: string | null;
   micError: string | null;
   me: PeerState | null;
@@ -68,6 +70,22 @@ function colorFor(id: string): string {
   return COLORS[h % COLORS.length];
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, errorMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(errorMessage)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export class PartyRoomClient {
   readonly code: string;
   readonly identity: Identity;
@@ -77,6 +95,8 @@ export class PartyRoomClient {
 
   private room: Room | null = null;
   private status: RoomStatus = 'idle';
+  private connectionStage = 'Initializing...';
+  private relayMode = false;
   private error: string | null = null;
   private micError: string | null = null;
   private me: PeerState;
@@ -84,6 +104,9 @@ export class PartyRoomClient {
   private messages: ChatMessage[] = [];
   private gameSignal = 0;
   private cameraFacing: 'user' | 'environment' = 'user';
+  private lastJoinOpts: { audio?: boolean; video?: boolean; facingMode?: 'user' | 'environment'; forceRelay?: boolean } = {};
+  private bc: BroadcastChannel | null = null;
+  private leftManually = false;
 
   private listeners = new Set<() => void>();
   private cachedSnapshot: RoomSnapshot;
@@ -104,7 +127,7 @@ export class PartyRoomClient {
       id: opts.identity.clientId,
       name: opts.identity.name,
       color: opts.identity.color || colorFor(opts.identity.clientId),
-      audioOn: true,
+      audioOn: false,
       videoOn: false,
       screenOn: false,
       cameraFacing: 'user',
@@ -120,6 +143,28 @@ export class PartyRoomClient {
 
     this.peers = [this.me];
     this.cachedSnapshot = this.buildSnapshot();
+    this.initBroadcastChannel();
+  }
+
+  private initBroadcastChannel() {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.bc = new BroadcastChannel(`pixelverse-party-${this.code}`);
+      this.bc.onmessage = (e) => {
+        const data = e.data;
+        if (!data) return;
+        if (data.type === 'chat' && data.message) {
+          this.pushMessage(data.message);
+        } else if (data.type === 'game') {
+          this.gameSignal++;
+          this.emit();
+        } else if (data.type === 'end_room' && !this.isHost) {
+          this.leave();
+        }
+      };
+    } catch {
+      /* ignore */
+    }
   }
 
   // useSyncExternalStore subscribe and getSnapshot
@@ -148,6 +193,8 @@ export class PartyRoomClient {
   private buildSnapshot(): RoomSnapshot {
     return {
       status: this.status,
+      connectionStage: this.connectionStage,
+      relayMode: this.relayMode,
       error: this.error,
       micError: this.micError,
       me: { ...this.me },
@@ -158,23 +205,28 @@ export class PartyRoomClient {
   }
 
   /**
-   * Connect to LiveKit Cloud SFU Room
+   * Connect to LiveKit Cloud SFU Room (Non-blocking UI entry + auto-TURN relay fallback)
    */
   async join(opts?: {
     audio?: boolean;
     video?: boolean;
     facingMode?: 'user' | 'environment';
+    forceRelay?: boolean;
   }): Promise<void> {
     if (this.status === 'connecting' || this.status === 'connected') return;
 
+    this.leftManually = false;
+    this.lastJoinOpts = { ...this.lastJoinOpts, ...opts };
     this.status = 'connecting';
+    this.connectionStage = opts?.forceRelay ? 'Connecting via firewall relay (TCP 443)...' : 'Requesting party pass...';
+    this.relayMode = Boolean(opts?.forceRelay);
     this.error = null;
     this.micError = null;
-    this.cameraFacing = opts?.facingMode || 'user';
+    this.cameraFacing = opts?.facingMode || this.cameraFacing || 'user';
     this.me.cameraFacing = this.cameraFacing;
     this.emit();
 
-    // 1. Fetch historical room messages
+    // 1. Fetch historical room messages (never blocks room join)
     loadMessages(this.code)
       .then((history) => {
         if (history.length > 0) {
@@ -193,104 +245,198 @@ export class PartyRoomClient {
       .catch(() => {});
 
     try {
-      // 2. Fetch authenticated LiveKit AccessToken from Next.js server endpoint
-      const tokenRes = await fetch('/api/party/livekit-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          room: this.code,
-          identity: this.identity.clientId,
-          name: this.identity.name,
-          color: this.identity.color,
-          isHost: this.isHost,
-        }),
-      });
+      // 2. Fetch authenticated LiveKit AccessToken with hard 8s timeout
+      const ctrl = new AbortController();
+      const fetchTimer = setTimeout(() => ctrl.abort(), 8000);
+      let tokenRes: Response;
+      try {
+        tokenRes = await fetch('/api/party/livekit-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            room: this.code,
+            identity: this.identity.clientId,
+            name: this.identity.name,
+            color: this.identity.color,
+            isHost: this.isHost,
+          }),
+          signal: ctrl.signal,
+        });
+      } finally {
+        clearTimeout(fetchTimer);
+      }
 
       if (!tokenRes.ok) {
         const data = await tokenRes.json().catch(() => ({}));
         if (data.missingConfig) {
           this.status = 'error';
+          this.connectionStage = 'Server config missing';
           this.error =
-            'LiveKit Cloud credentials required: Please set LIVEKIT_API_KEY and LIVEKIT_API_SECRET in your environment variables.';
+            'LiveKit Cloud credentials required: Please set LIVEKIT_API_KEY and LIVEKIT_API_SECRET in environment variables.';
           this.emit();
           return;
         }
-        throw new Error(data.error || `Server responded with ${tokenRes.status}`);
+        throw new Error(data.error || `Token server returned HTTP ${tokenRes.status}`);
       }
 
       const { token, url, identity: serverIdentity } = await tokenRes.json();
-      if (!token) throw new Error('No access token received from server');
+      if (!token || !url) throw new Error('Invalid token response from server');
 
-      // Update identity if server derived one from authenticated user session
       if (serverIdentity && serverIdentity !== this.me.id) {
         this.me.id = serverIdentity;
       }
 
-      // 3. Instantiate LiveKit Client Room with adaptive bandwidth and noise suppression
-      const room = new Room({
-        adaptiveStream: true,
-        dynacast: true,
-        audioCaptureDefaults: {
-          autoGainControl: true,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-        videoCaptureDefaults: {
-          resolution: { width: 1280, height: 720, frameRate: 30 },
-        },
-      });
-
-      this.room = room;
-      this.bindRoomEvents(room);
-
-      // 4. Connect to LiveKit Cloud Room
-      console.log(`[LiveKit] Connecting to ${url} for room ${this.code}...`);
-      await room.connect(url, token);
-      console.log(`[LiveKit] Successfully connected to room: ${room.name}`);
-
-      // 5. Unlock audio playback for browser autoplay policies
-      await room.startAudio().catch(() => {});
-
-      // 6. Publish Initial Audio Track
-      if (opts?.audio !== false) {
-        try {
-          await room.localParticipant.setMicrophoneEnabled(true);
-          this.me.audioOn = true;
-        } catch (err: any) {
-          console.warn('[LiveKit] Microphone access denied or unavailable:', err?.message || err);
-          this.micError = 'Microphone permission denied. Click unmute when ready.';
-          this.me.audioOn = false;
+      // 3. Connect to LiveKit Cloud SFU (with automatic TURN TLS 443 relay fallback)
+      const connectToRoom = async (useRelay: boolean) => {
+        if (this.room) {
+          try {
+            await this.room.disconnect();
+          } catch {}
+          this.room = null;
         }
-      } else {
-        this.me.audioOn = false;
+
+        const room = new Room({
+          adaptiveStream: true,
+          dynacast: true,
+          audioCaptureDefaults: {
+            autoGainControl: true,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+          videoCaptureDefaults: {
+            resolution: { width: 1280, height: 720, frameRate: 30 },
+          },
+        });
+
+        this.room = room;
+        this.bindRoomEvents(room);
+        this.relayMode = useRelay;
+        this.connectionStage = useRelay
+          ? 'Retrying via encrypted TCP/443 relay...'
+          : 'Connecting to LiveKit voice server...';
+        this.emit();
+
+        await withTimeout(
+          room.connect(url, token, {
+            autoSubscribe: true,
+            peerConnectionTimeout: 10000,
+            rtcConfig: useRelay ? { iceTransportPolicy: 'relay' } : undefined,
+          }),
+          12000,
+          'Voice server connection timed out (network/firewall may block WebRTC UDP).'
+        );
+
+        return room;
+      };
+
+      let connectedRoom: Room;
+      try {
+        connectedRoom = await connectToRoom(Boolean(opts?.forceRelay));
+      } catch (firstErr: any) {
+        if (!opts?.forceRelay && !this.leftManually) {
+          console.warn('[LiveKit] Direct WebRTC connect failed, falling back to TURN TLS relay:', firstErr?.message);
+          connectedRoom = await connectToRoom(true);
+        } else {
+          throw firstErr;
+        }
       }
 
-      // 7. Publish Initial Video Track
-      if (opts?.video) {
-        try {
-          await room.localParticipant.setCameraEnabled(true, {
-            facingMode: this.cameraFacing,
-          });
-          this.me.videoOn = true;
-        } catch (err: any) {
-          console.warn('[LiveKit] Camera access denied or unavailable:', err?.message || err);
-          this.me.videoOn = false;
-        }
-      } else {
-        this.me.videoOn = false;
+      if (this.leftManually) {
+        connectedRoom.disconnect().catch(() => {});
+        return;
       }
 
-      // 8. Rebuild local stream and sync participant list
+      // 4. Mark connected immediately — do NOT hang waiting for browser mic/cam permission prompts!
       this.status = 'connected';
-      this.rebuildLocalStream();
+      this.connectionStage = this.relayMode ? 'Voice Connected (Firewall Relay)' : 'Voice Connected';
+      this.error = null;
       this.rebuildPeers();
       this.emit();
+
+      // 5. Unlock audio playback non-blocking
+      withTimeout(connectedRoom.startAudio(), 1500, 'Audio unlock timeout').catch(() => {});
+
+      // 6. Enable Mic & Camera asynchronously so Firefox/browser prompts never block entering the room
+      this.enableInitialMedia(connectedRoom, opts);
     } catch (err: any) {
+      if (this.leftManually) return;
       console.error('[LiveKit Join Error]', err);
       this.status = 'error';
-      this.error = err?.message || 'Could not connect to the video room.';
+      this.connectionStage = 'Voice offline (Chat & Game active)';
+      this.error = err?.name === 'AbortError'
+        ? 'Server request timed out. Check your internet connection and retry.'
+        : err?.message || 'Could not connect to the voice server.';
       this.emit();
     }
+  }
+
+  private async enableInitialMedia(
+    room: Room,
+    opts?: { audio?: boolean; video?: boolean; facingMode?: 'user' | 'environment' }
+  ) {
+    if (opts?.audio !== false) {
+      try {
+        await withTimeout(
+          room.localParticipant.setMicrophoneEnabled(true),
+          8000,
+          'Microphone permission timed out. Click Unmute once allowed.'
+        );
+        if (this.room === room) {
+          this.me.audioOn = true;
+          this.micError = null;
+        }
+      } catch (err: any) {
+        if (this.room === room) {
+          this.me.audioOn = false;
+          this.micError = err?.message?.includes('timed out')
+            ? err.message
+            : 'Microphone blocked or unavailable. Allow mic access in browser and click Unmute.';
+        }
+      }
+      if (this.room === room) {
+        this.rebuildLocalStream();
+        this.emit();
+      }
+    }
+
+    if (opts?.video) {
+      try {
+        await withTimeout(
+          room.localParticipant.setCameraEnabled(true, {
+            facingMode: this.cameraFacing,
+          }),
+          8000,
+          'Camera permission timed out.'
+        );
+        if (this.room === room) {
+          this.me.videoOn = true;
+        }
+      } catch {
+        if (this.room === room) {
+          this.me.videoOn = false;
+        }
+      }
+      if (this.room === room) {
+        this.rebuildLocalStream();
+        this.emit();
+      }
+    }
+  }
+
+  async retryConnection(forceRelay = false): Promise<void> {
+    if (this.room) {
+      try {
+        await this.room.disconnect();
+      } catch {}
+      this.room = null;
+    }
+    this.status = 'idle';
+    await this.join({
+      ...this.lastJoinOpts,
+      audio: this.me.audioOn || this.lastJoinOpts.audio,
+      video: this.me.videoOn || this.lastJoinOpts.video,
+      forceRelay,
+    });
   }
 
   /**
@@ -398,6 +544,7 @@ export class PartyRoomClient {
     // Reconnecting / Reconnected states
     room.on(RoomEvent.Reconnecting, () => {
       console.warn('[LiveKit] Reconnecting to room...');
+      this.connectionStage = 'Reconnecting voice...';
       this.peers.forEach((p) => {
         if (!p.isLocal) p.connection = 'connecting';
       });
@@ -406,14 +553,20 @@ export class PartyRoomClient {
 
     room.on(RoomEvent.Reconnected, () => {
       console.log('[LiveKit] Reconnected successfully');
+      this.status = 'connected';
+      this.connectionStage = this.relayMode ? 'Voice Connected (Firewall Relay)' : 'Voice Connected';
+      this.error = null;
       this.rebuildPeers();
       this.emit();
     });
 
     // Disconnected
     room.on(RoomEvent.Disconnected, () => {
-      console.log('[LiveKit] Disconnected from room');
-      this.status = 'closed';
+      if (this.leftManually || this.room !== room) return;
+      console.log('[LiveKit] Disconnected from voice server');
+      this.status = 'error';
+      this.connectionStage = 'Voice Disconnected';
+      this.error = 'Voice connection closed. Click Retry Voice to reconnect.';
       this.rebuildPeers();
       this.emit();
     });
@@ -510,17 +663,25 @@ export class PartyRoomClient {
    * Microphone Toggle
    */
   async toggleMic(): Promise<void> {
-    if (!this.room) return;
+    if (!this.room || this.status !== 'connected') {
+      this.micError = 'Connect to voice first to use your microphone.';
+      this.emit();
+      return;
+    }
     const next = !this.me.audioOn;
     try {
-      await this.room.localParticipant.setMicrophoneEnabled(next);
+      await withTimeout(
+        this.room.localParticipant.setMicrophoneEnabled(next),
+        8000,
+        'Microphone prompt timed out. Allow mic permission in your browser.'
+      );
       this.me.audioOn = next;
       this.micError = null;
       this.rebuildLocalStream();
       this.emit();
     } catch (err: any) {
       console.warn('[LiveKit] toggleMic failed:', err);
-      this.micError = 'Microphone access failed. Please check browser permissions.';
+      this.micError = err?.message || 'Microphone access failed. Please check browser permissions.';
       this.emit();
     }
   }
@@ -529,17 +690,26 @@ export class PartyRoomClient {
    * Camera Toggle
    */
   async toggleCamera(): Promise<void> {
-    if (!this.room) return;
+    if (!this.room || this.status !== 'connected') {
+      this.micError = 'Connect to voice first to enable your camera.';
+      this.emit();
+      return;
+    }
     const next = !this.me.videoOn;
     try {
-      await this.room.localParticipant.setCameraEnabled(next, {
-        facingMode: this.cameraFacing,
-      });
+      await withTimeout(
+        this.room.localParticipant.setCameraEnabled(next, {
+          facingMode: this.cameraFacing,
+        }),
+        8000,
+        'Camera prompt timed out.'
+      );
       this.me.videoOn = next;
       this.rebuildLocalStream();
       this.emit();
     } catch (err: any) {
       console.warn('[LiveKit] toggleCamera failed:', err);
+      this.micError = 'Camera permission denied or no camera detected.';
       this.emit();
     }
   }
@@ -630,7 +800,13 @@ export class PartyRoomClient {
 
     this.pushMessage(msg);
 
-    if (this.room) {
+    if (this.bc) {
+      try {
+        this.bc.postMessage({ type: 'chat', message: msg });
+      } catch {}
+    }
+
+    if (this.room && this.status === 'connected') {
       try {
         const payload = new TextEncoder().encode(JSON.stringify({ type: 'chat', message: msg }));
         await this.room.localParticipant.publishData(payload, { reliable: true });
@@ -653,7 +829,12 @@ export class PartyRoomClient {
    */
   async launchGameForAll(): Promise<void> {
     if (!this.isHost) return;
-    if (this.room) {
+    if (this.bc) {
+      try {
+        this.bc.postMessage({ type: 'game' });
+      } catch {}
+    }
+    if (this.room && this.status === 'connected') {
       try {
         const payload = new TextEncoder().encode(JSON.stringify({ type: 'game' }));
         await this.room.localParticipant.publishData(payload, { reliable: true });
@@ -674,7 +855,12 @@ export class PartyRoomClient {
    */
   async endRoom(): Promise<void> {
     if (!this.isHost) return;
-    if (this.room) {
+    if (this.bc) {
+      try {
+        this.bc.postMessage({ type: 'end_room' });
+      } catch {}
+    }
+    if (this.room && this.status === 'connected') {
       try {
         const payload = new TextEncoder().encode(JSON.stringify({ type: 'end_room' }));
         await this.room.localParticipant.publishData(payload, { reliable: true });
@@ -688,6 +874,14 @@ export class PartyRoomClient {
    * Leave room and clean up media tracks
    */
   leave(): void {
+    this.leftManually = true;
+    if (this.bc) {
+      try {
+        this.bc.close();
+      } catch {}
+      this.bc = null;
+    }
+
     if (this.room) {
       try {
         this.room.disconnect();

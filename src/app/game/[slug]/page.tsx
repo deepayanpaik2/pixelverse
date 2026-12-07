@@ -76,7 +76,8 @@ export default function GamePlayerPage() {
       });
 
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      const shareUrl = `${origin}/rooms/${room.code}?duel=1`;
+      const shareParams = new URLSearchParams({ duel: '1', game: game.id, name: room.name });
+      const shareUrl = `${origin}/rooms/${room.code}?${shareParams.toString()}`;
       const message = `⚔️ ${creatorName} challenged you to a 1v1 Duel in ${game.title}!\n🎮 Join the match now: ${shareUrl}`;
 
       setDuelCode(room.code);
@@ -92,8 +93,13 @@ export default function GamePlayerPage() {
       // Fallback duel code
       const fallbackCode = Math.random().toString(36).substring(2, 8).toUpperCase();
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      const shareUrl = `${origin}/rooms/${fallbackCode}?duel=1&game=${game.id}`;
       const creatorName = user?.display_name || 'Gamer';
+      const shareParams = new URLSearchParams({
+        duel: '1',
+        game: game.id,
+        name: `⚔️ ${creatorName}'s ${game.title} Duel`,
+      });
+      const shareUrl = `${origin}/rooms/${fallbackCode}?${shareParams.toString()}`;
       const message = `⚔️ ${creatorName} challenged you to a 1v1 Duel in ${game.title}!\n🎮 Join the match now: ${shareUrl}`;
 
       setDuelCode(fallbackCode);
